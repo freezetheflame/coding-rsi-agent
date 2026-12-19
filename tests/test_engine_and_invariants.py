@@ -283,6 +283,9 @@ def test_version_materialization_applies_patch_cleanly(tmp_path: Path):
     changes = proj / "changes"
     src.mkdir(parents=True)
     changes.mkdir(parents=True)
+    # Initialize an enclosing git repo with .version_cache gitignored (regression test!)
+    subprocess.run(["git", "init"], cwd=str(proj), check=True, capture_output=True)
+    (proj / ".gitignore").write_text(".version_cache/\n", encoding="utf-8")
     (src / "hello.py").write_text("VALUE = 1\n", encoding="utf-8", newline="\n")
     (changes / "1.patch").write_text(
         "diff --git a/hello.py b/hello.py\n"

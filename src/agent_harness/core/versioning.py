@@ -7,6 +7,7 @@ Ensures `src/` stays clean as V0 while V1 applies `changes/1.patch` and V2 appli
 from __future__ import annotations
 
 import hashlib
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -37,10 +38,21 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
     content = patch_file.read_text(encoding="utf-8")
     if not content.strip():
         raise RuntimeError(f"Patch file is empty: {patch_file}")
+
+    # Isolate git apply from any enclosing repository (e.g., project root `.git`),
+    # otherwise git apply treats cwd as a subdirectory filter and silently skips hunks!
+    env = dict(os.environ)
+    env["GIT_CEILING_DIRECTORIES"] = str(target_dir.parent.resolve())
+    env.pop("GIT_DIR", None)
+    env.pop("GIT_WORK_TREE", None)
+
+    before_digest = _hash_tree_and_patches(target_dir, [])
+
     # Check cleanly first
     check = subprocess.run(
         ["git", "apply", "--check", str(patch_file.resolve())],
         cwd=str(target_dir),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -54,6 +66,7 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
     proc = subprocess.run(
         ["git", "apply", str(patch_file.resolve())],
         cwd=str(target_dir),
+        env=env,
         capture_output=True,
         text=True,
         encoding="utf-8",
@@ -63,6 +76,11 @@ def _apply_patch(target_dir: Path, patch_file: Path) -> None:
         raise RuntimeError(
             f"Patch {patch_file.name} failed git apply in {target_dir}:\n"
             f"{proc.stderr or proc.stdout}"
+        )
+    after_digest = _hash_tree_and_patches(target_dir, [])
+    if after_digest == before_digest:
+        raise RuntimeError(
+            f"Invariant violation: {patch_file.name} exited 0 but modified zero bytes in {target_dir}"
         )
 
 

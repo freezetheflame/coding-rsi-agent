@@ -50,6 +50,7 @@ def _init_temp_git_repo(src_dir: Path, work_dir: Path) -> None:
         work_dir,
         ignore=shutil.ignore_patterns("__pycache__", "*.pyc", ".pytest_cache"),
     )
+    (work_dir / ".gitignore").write_text("__pycache__/\n*.py[cod]\n.pytest_cache/\n", encoding="utf-8", newline="\n")
     subprocess.run(["git", "init"], cwd=str(work_dir), check=True, capture_output=True)
     subprocess.run(
         ["git", "config", "user.email", "rsi-agent@local"],
@@ -78,6 +79,7 @@ def _build_rsi_prompt(
     source_version: VersionTag,
     report: DiagnosticReport,
     course_config: CourseConfig,
+    rsi_step_limit: int,
 ) -> str:
     return f"""\
 You are performing Recursive Self-Improvement (RSI) Round {round_id} on your own Agent Harness codebase (currently version {source_version}).
@@ -85,15 +87,30 @@ You are performing Recursive Self-Improvement (RSI) Round {round_id} on your own
 Your workspace root IS the `src/` directory of the harness itself (`agent_harness/...`).
 All edits you make will be exported as `changes/{round_id}.patch` (applied relative to `src/`).
 
+## Codebase Map (Read ONLY what you need to save steps!)
+- `agent_harness/policies/defaults.py` — `PolicyConfig` thresholds
+- `agent_harness/policies/context_builder.py` — `SYSTEM_PROMPT`, `build_context`, budget notices, compaction
+- `agent_harness/policies/observation.py` — tool output truncation & `read_log` guidance
+- `agent_harness/policies/stall_guard.py` — repetition / overlap / error steering via `pending_tail_notices`
+- `agent_harness/policies/stop_gate.py` — `finish` completion gate
+- `agent_harness/policies/safety_guard.py` — command safety rules
+- `agent_harness/tools/builtin.py` — tool implementations (`read`, `edit`, `run`, `read_log`, etc.)
+- `agent_harness/tools/fs_provider.py` — `LocalWorkspaceFS` file read/write/search/git_diff
+
+## Pacing Requirement (CRITICAL)
+- You have **{rsi_step_limit} total action steps** for this self-improvement task.
+- Spend **at most 8-10 steps** reading ONLY the relevant files above in parallel.
+- Call `plan` by step 12, apply ALL planned `edit`(s) by step 25, verify with `python -m py_compile ...` via `run`, and call `finish` cleanly so your patch is 100% complete!
+
 ## Hard Invariants (NEVER Break These!)
 1. Preserve 100% compatibility with `config.json` (`model`, `params`, `limit`, `metric`).
 2. Preserve strict `runs.jsonl` projection invariants:
    - Continuous 1-based `step` numbering.
    - Every successful `read` MUST keep `target = "<posix_rel_path>:<start>-<end>"` and `result.hash = <sha256[:8]>`.
    - `stop == "limit"` MUST correspond to `steps == limit`.
-3. Keep modifications focused, clean, modular, and localized primarily inside `agent_harness/policies/` (or tightly scoped helper modules) so the patch is readable, explainable, and maintainable.
+3. Keep modifications focused, clean, modular, and localized primarily inside `agent_harness/policies/` (or tightly scoped helper modules in `agent_harness/tools/`) so the patch is readable, explainable, and passes the full `pytest` unit test suite.
 4. Keep Prefix-Cache friendliness intact: never mutate earlier system prompt bytes mid-window; inject dynamic context as trailing notices or at compaction boundaries.
-5. After editing, verify your changes compile cleanly (and pass any checks you run). Do NOT leave untracked temporary files in the workspace.
+5. After editing, verify syntax cleanly. Do NOT leave untracked temporary files in the workspace.
 
 ## Shared Config Context
 ```json
@@ -104,14 +121,11 @@ All edits you make will be exported as `changes/{round_id}.patch` (applied relat
 {report.to_markdown()}
 
 ## Your Task
-1. Inspect the diagnostic report above and explore `agent_harness/` using `outline`, `search`, and `read`.
-2. Identify the single highest-leverage recurring inefficiency or flaw directly evidenced by the logs (especially impacting `{course_config.metric}`, cache efficiency, or task completion reliability).
-3. Call `plan` explaining:
-   - What exact problem appears in the logs (citing concrete `task_id` and `step` numbers),
-   - Which file/function/policy rule you will modify,
-   - How old vs new behavior differs, and why it improves the target metric without hurting patch quality.
+1. Review the diagnostic report above and quickly inspect the relevant files under `agent_harness/policies/` (and `agent_harness/tools/` if relevant).
+2. Choose **1-2 closely connected highest-leverage root causes** directly evidenced by the logs above that will substantially reduce `{course_config.metric}` while improving clean `finish` completion rate and patch quality (without breaking any existing unit tests!).
+3. Call `plan` citing concrete `[task_id, step]` evidence and exact files/functions to modify.
 4. Implement the improvement cleanly using `edit`.
-5. Run quick syntax / verification commands via `run`, then call `finish` with a concise summary of the exact change made.
+5. Run quick syntax verification via `run`, then call `finish` with a concise 1-2 sentence summary of the exact rule/function changed.
 """
 
 
@@ -148,6 +162,7 @@ async def improve(
                 source_version=source_version,
                 report=report,
                 course_config=course_config,
+                rsi_step_limit=rsi_step_limit,
             ),
             split="rsi",
         )
@@ -181,7 +196,11 @@ async def improve(
             default_params=course_config.params,
             strict_single_model=True,
         )
-        rsi_db = Path(tmp) / "rsi_meta.db"
+        out_path = Path(patch_out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        rsi_db = Path(db_path).resolve().parent / f"rsi_round_{round_id}.db"
+        if rsi_db.exists():
+            rsi_db.unlink()
         rsi_store = SQLiteEventStore(rsi_db)
         engine = AgentEngine(
             course_config=rsi_course_cfg,
@@ -203,18 +222,34 @@ async def improve(
                 mark_official=False,
             )
             patch_diff = fs.git_diff()
+            # Extract finish summary if agent finished cleanly
+            finish_summary = ""
+            for ev in rsi_store.get_step_events(run_res.run_id):
+                if ev["action"] == "finish" and ev["status"] == "ok":
+                    finish_summary = str(json.loads(ev.get("payload_json") or "{}").get("summary") or "")
         finally:
             await shell.close()
             await gateway.close()
             rsi_store.close()
 
-        # Run Gate 1 (full pytest invariant suite against the candidate src/ copy)
-        verifier = TwoSpeedVerifier(root)
-        gate1 = verifier.run_gate1_unit_invariants(work_src)
+        # Run Gate 1 (clean finish + non-empty patch + full pytest invariant suite)
+        if not patch_diff.strip():
+            gate1 = GateResult(
+                passed=False,
+                gate_name="gate1_unit_invariants",
+                summary="Rejected: RSI agent produced an empty patch (0 bytes).",
+            )
+        elif run_res.stop != "finish":
+            gate1 = GateResult(
+                passed=False,
+                gate_name="gate1_unit_invariants",
+                summary=f"Rejected: RSI agent did not finish cleanly (stop={run_res.stop}, steps={run_res.steps}); patch may be partial.",
+            )
+        else:
+            verifier = TwoSpeedVerifier(root)
+            gate1 = verifier.run_gate1_unit_invariants(work_src)
 
     # Save patch even for human inspection, flagging gate status clearly
-    out_path = Path(patch_out)
-    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(patch_diff, encoding="utf-8", newline="\n")
 
     # Build draft changes.jsonl entry with exact evidence pointer from report
@@ -232,7 +267,7 @@ async def improve(
     draft = {
         "round": round_id,
         "problem": f"[Review/refine from diagnostic report for {source_version}]",
-        "change": (run_res.error_message or "See generated patch diff in changes/"),
+        "change": (finish_summary or run_res.error_message or "See generated patch diff in changes/")[:400],
         "before": before_ref,
         "after": ["<fill_after_running_next_version>", 1],
     }
