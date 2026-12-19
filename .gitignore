@@ -1,0 +1,38 @@
+# Secrets & Environment
+.env
+.env.*
+*.key
+*secret*
+newapi-usage.md
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Runtime data, databases, sandboxes, and SWE-bench repos (NEVER commit or package)
+data/
+worktrees/
+outputs/
+.cache/
+.version_cache/
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.zip
+*.log
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
