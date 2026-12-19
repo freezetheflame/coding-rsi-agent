@@ -42,12 +42,54 @@ def compute_repeat_reads(step_rows: list[dict[str, Any]]) -> int | None:
     return sum(max(0, count - 1) for count in seen.values())
 
 
+def compute_overlap_reads(step_rows: list[dict[str, Any]]) -> int:
+    """Count successful `read` steps whose line range overlaps an earlier unchanged read of the same file."""
+    seen_ranges: dict[str, list[tuple[int, int]]] = {}
+    overlaps = 0
+    for row in step_rows:
+        act = row.get("action")
+        res = row.get("result") or {}
+        tgt = str(row.get("target") or "")
+        if act == "edit" and res.get("status") == "ok":
+            seen_ranges.pop(tgt, None)
+        elif act == "read" and res.get("status") == "ok" and ":" in tgt:
+            fpath, span = tgt.rsplit(":", 1)
+            parts = span.split("-")
+            if len(parts) == 2 and parts[0].isdigit() and parts[1].isdigit():
+                s, e = int(parts[0]), int(parts[1])
+                prev = seen_ranges.setdefault(fpath, [])
+                if any(not (e < ps or s > pe) for ps, pe in prev):
+                    overlaps += 1
+                prev.append((s, e))
+    return overlaps
+
+
+def compute_wasted_steps(step_rows: list[dict[str, Any]]) -> int | None:
+    """Deterministic process metric computable solely from runs.jsonl:
+
+    wasted_steps = non-ok tool steps (error/timeout)
+                 + read_log truncation-recovery churn steps
+                 + overlapping reads on unchanged files.
+    Returns None when step_rows is empty (steps == 0), else non-negative int.
+    """
+    if not step_rows:
+        return None
+    non_ok = sum(1 for r in step_rows if (r.get("result") or {}).get("status") != "ok")
+    read_log_churn = sum(1 for r in step_rows if r.get("action") == "read_log")
+    overlap_reads = compute_overlap_reads(step_rows)
+    return non_ok + read_log_churn + overlap_reads
+
+
 def compute_metric(metric_name: str, step_rows: list[dict[str, Any]]) -> int | float | None:
     """Dispatch metric computation by config.json metric name."""
     if metric_name == "repeat_reads":
         return compute_repeat_reads(step_rows)
+    if metric_name == "wasted_steps":
+        return compute_wasted_steps(step_rows)
     if not step_rows:
         return None
+    if metric_name == "overlap_reads":
+        return compute_overlap_reads(step_rows)
     if metric_name == "tool_errors":
         return sum(1 for r in step_rows if (r.get("result") or {}).get("status") == "error")
     if metric_name == "edit_errors":

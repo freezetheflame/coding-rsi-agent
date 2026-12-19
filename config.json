@@ -7,5 +7,5 @@
     "stream": true
   },
   "limit": 30,
-  "metric": "repeat_reads"
+  "metric": "wasted_steps"
 }

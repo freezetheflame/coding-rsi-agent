@@ -219,7 +219,10 @@ async def improve(
 
     # Build draft changes.jsonl entry with exact evidence pointer from report
     before_ref = ["", 1]
-    if report.repeat_read_hotspots:
+    if report.overlap_read_hotspots:
+        h0 = report.overlap_read_hotspots[0]
+        before_ref = [h0["task_id"], h0["steps"][0]]
+    elif report.repeat_read_hotspots:
         h0 = report.repeat_read_hotspots[0]
         before_ref = [h0["task_id"], h0["steps"][1] if len(h0["steps"]) > 1 else h0["steps"][0]]
     elif report.representative_traces:

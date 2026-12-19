@@ -317,3 +317,21 @@ def test_sqlite_queue_locality_and_crash_recovery(tmp_path: Path):
     t_again = store.claim_next_task("V0", "w2")
     assert t_again is not None and t_again.instance_id == t1.instance_id
     store.close()
+
+
+def test_compute_wasted_steps_metric():
+    from agent_harness.storage.projector import compute_metric, compute_overlap_reads, compute_wasted_steps
+
+    assert compute_wasted_steps([]) is None
+    rows = [
+        {"action": "read", "target": "a.py:1-100", "result": {"status": "ok", "hash": "11111111"}},
+        {"action": "read", "target": "a.py:80-150", "result": {"status": "ok", "hash": "22222222"}},  # overlap +1
+        {"action": "read_log", "target": "event:1:1-50", "result": {"status": "ok"}},  # read_log +1
+        {"action": "run", "target": "pytest", "result": {"status": "error"}},  # error +1
+        {"action": "edit", "target": "a.py", "result": {"status": "ok"}},  # resets overlap tracker for a.py
+        {"action": "read", "target": "a.py:80-150", "result": {"status": "ok", "hash": "33333333"}},  # post-edit -> NOT overlap!
+    ]
+    assert compute_overlap_reads(rows) == 1
+    assert compute_wasted_steps(rows) == 3
+    assert compute_metric("wasted_steps", rows) == 3
+
