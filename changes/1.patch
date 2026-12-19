@@ -1,0 +1,232 @@
+diff --git a/agent_harness/policies/defaults.py b/agent_harness/policies/defaults.py
+index 5c429dd..1ef6759 100644
+--- a/agent_harness/policies/defaults.py
++++ b/agent_harness/policies/defaults.py
+@@ -23,6 +23,11 @@ class PolicyConfig:
+     # Stall & repetition guard
+     identical_action_repeat_threshold: int = 2
+     consecutive_error_threshold: int = 3
++    # Overlapping re-read steering (wasted_steps reduction)
++    read_overlap_notice_threshold: float = 0.5
++    read_overlap_min_lines: int = 8
++    read_overlap_max_ranges_per_file: int = 32
++    read_overlap_max_tracked_files: int = 128
+ 
+     # Deterministic Stop Gate (Claude Code anti-premature-finish)
+     enable_stop_gate: bool = True
+diff --git a/agent_harness/policies/stall_guard.py b/agent_harness/policies/stall_guard.py
+index 9b89b3b..7f4fb34 100644
+--- a/agent_harness/policies/stall_guard.py
++++ b/agent_harness/policies/stall_guard.py
+@@ -42,6 +42,70 @@ class StallGuardPolicy:
+                 "file, or test a concrete hypothesis instead.]"
+             )
+ 
++        # Successful edits invalidate the read-range history for that file.
++        if tc.name == "edit" and res.status == "ok":
++            mutated = (res.metadata or {}).get("mutated_path") or res.target
++            if mutated:
++                reads_by_file = ctx.state.get("read_ranges_by_file")
++                if reads_by_file:
++                    reads_by_file.pop(mutated, None)
++
++        # Overlapping re-reads: lines already seen since the last edit carry no
++        # new information and count against `wasted_steps`. Steer to unread ranges.
++        if tc.name == "read" and res.status == "ok":
++            md = res.metadata or {}
++            path = str(md.get("path") or "")
++            try:
++                start = int(md.get("start") or 0)
++                end = int(md.get("end") or 0)
++            except (TypeError, ValueError):
++                start = end = 0
++            if path and 0 < start <= end:
++                reads_by_file: dict[str, list[tuple[int, int]]] = ctx.state.setdefault(
++                    "read_ranges_by_file", {}
++                )
++                prev = list(reads_by_file.get(path, ()))
++                new_len = end - start + 1
++                overlap_lines = sum(
++                    max(0, min(end, pe) - max(start, ps) + 1) for ps, pe in prev
++                )
++                exact_dup = (start, end) in prev
++                if (
++                    not exact_dup
++                    and overlap_lines >= self.config.read_overlap_min_lines
++                    and overlap_lines / new_len >= self.config.read_overlap_notice_threshold
++                ):
++                    first_unread = self._first_unread_line(start, end, prev)
++                    if first_unread is None:
++                        hint = "the entire range is already covered by earlier reads"
++                    else:
++                        hint = (
++                            f"only lines {first_unread}-{end} add new information; "
++                            f"start reading at line {first_unread}"
++                        )
++                    notices.append(
++                        "[StallGuard: `read` of {path}:{start}-{end} re-covers {overlap} of {total} "
++                        "lines already read since the last edit ({ratio:.0%} overlap). {hint}. "
++                        "Read only unread ranges, or proceed to `edit`/`run` verification.]".format(
++                            path=path,
++                            start=start,
++                            end=end,
++                            overlap=overlap_lines,
++                            total=new_len,
++                            ratio=overlap_lines / new_len,
++                            hint=hint,
++                        )
++                    )
++                reads_by_file[path] = self._merge_ranges(prev + [(start, end)])[
++                    -self.config.read_overlap_max_ranges_per_file :
++                ]
++                # Bound policy state memory: evict oldest tracked files.
++                if len(reads_by_file) > self.config.read_overlap_max_tracked_files:
++                    for key in list(reads_by_file)[
++                        : len(reads_by_file) - self.config.read_overlap_max_tracked_files
++                    ]:
++                        del reads_by_file[key]
++
+         # Track consecutive errors
+         consec_err = int(ctx.state.get("consecutive_errors", 0))
+         if res.status != "ok":
+@@ -62,3 +126,30 @@ class StallGuardPolicy:
+             tail_bag.extend(notices)
+             return HookDirective(notices=notices)
+         return None
++
++    @staticmethod
++    def _merge_ranges(ranges: list[tuple[int, int]]) -> list[tuple[int, int]]:
++        """Merge overlapping/adjacent (start, end) ranges into minimal intervals."""
++        merged: list[tuple[int, int]] = []
++        for start, end in sorted(ranges):
++            if merged and start <= merged[-1][1] + 1:
++                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
++            else:
++                merged.append((start, end))
++        return merged
++
++    @staticmethod
++    def _first_unread_line(
++        start: int, end: int, ranges: list[tuple[int, int]]
++    ) -> int | None:
++        """Return the smallest line in [start, end] not covered by ranges, else None."""
++        line = start
++        for rs, re_ in sorted(ranges):
++            if re_ < line:
++                continue
++            if rs > line:
++                return line
++            line = re_ + 1
++            if line > end:
++                return None
++        return line if line <= end else None
+diff --git a/agent_harness/tools/edit_kernel.py b/agent_harness/tools/edit_kernel.py
+index e6cd490..d5e1b01 100644
+--- a/agent_harness/tools/edit_kernel.py
++++ b/agent_harness/tools/edit_kernel.py
+@@ -16,6 +16,8 @@ import difflib
+ from dataclasses import dataclass
+ from pathlib import Path
+ 
++from agent_harness.tools.fs_provider import apply_newline_style, detect_newline_style
++
+ 
+ @dataclass(frozen=True)
+ class EditHunk:
+@@ -207,6 +209,12 @@ def apply_edits_atomic(
+                 n=2,
+             )
+         )
++        # Preserve the original file's dominant newline style (CRLF checkouts) so
++        # overwriting an existing file does not rewrite every line in git diffs.
++        final_text = apply_newline_style(
++            candidate,
++            detect_newline_style(original_content) if original_content else "lf",
++        )
+         return (
+             EditOutcome(
+                 ok=True,
+@@ -214,7 +222,7 @@ def apply_edits_atomic(
+                 diff_preview=diff[:3000],
+                 match_tier="create",
+             ),
+-            candidate,
++            final_text,
+         )
+ 
+     if original_content is None:
+@@ -229,6 +237,7 @@ def apply_edits_atomic(
+         return (EditOutcome(ok=False, message="No edits provided."), None)
+ 
+     working = original_content.replace("\r\n", "\n")
++    original_style = detect_newline_style(original_content)
+     tiers: list[str] = []
+     for idx, hunk in enumerate(hunks, start=1):
+         ok, res, tier = _apply_single_hunk(working, hunk)
+@@ -254,6 +263,9 @@ def apply_edits_atomic(
+             n=2,
+         )
+     )
++    # Restore the file's original dominant newline style so CRLF checkouts keep
++    # their line endings and git diffs stay minimal.
++    final_text = apply_newline_style(working, original_style)
+     return (
+         EditOutcome(
+             ok=True,
+@@ -261,5 +273,5 @@ def apply_edits_atomic(
+             diff_preview=diff[:3000],
+             match_tier=",".join(tiers),
+         ),
+-        working,
++        final_text,
+     )
+diff --git a/agent_harness/tools/fs_provider.py b/agent_harness/tools/fs_provider.py
+index bc5dd2b..f6c34cb 100644
+--- a/agent_harness/tools/fs_provider.py
++++ b/agent_harness/tools/fs_provider.py
+@@ -12,6 +12,26 @@ from pathlib import Path
+ 
+ from agent_harness.core.seams import SearchMatch
+ 
++
++def detect_newline_style(text: str | bytes) -> str:
++    """Return 'crlf' when CRLF is the dominant line ending, else 'lf'."""
++    if isinstance(text, bytes):
++        crlf = text.count(b"\r\n")
++        lf = text.count(b"\n") - crlf
++    else:
++        crlf = text.count("\r\n")
++        lf = text.count("\n") - crlf
++    return "crlf" if crlf > lf else "lf"
++
++
++def apply_newline_style(content: str, style: str) -> str:
++    """Normalize all line terminators of `content` to the requested style."""
++    normalized = content.replace("\r\n", "\n")
++    if style == "crlf":
++        return normalized.replace("\n", "\r\n")
++    return normalized
++
++
+ IGNORED_DIRS = frozenset(
+     {
+         ".git",
+@@ -85,9 +105,15 @@ class LocalWorkspaceFS:
+     def write_text(self, rel_path: str, content: str) -> None:
+         target = self._resolve_safe(rel_path)
+         target.parent.mkdir(parents=True, exist_ok=True)
+-        # Enforce LF line endings for clean cross-platform SWE-bench diffs
+-        normalized = content.replace("\r\n", "\n")
+-        target.write_text(normalized, encoding="utf-8", newline="\n")
++        # Preserve the existing file's dominant newline style (e.g. CRLF Windows
++        # checkouts) so edits don't rewrite every line and bloat git diffs.
++        style = "lf"
++        if target.is_file():
++            try:
++                style = detect_newline_style(target.read_bytes())
++            except OSError:
++                style = "lf"
++        target.write_text(apply_newline_style(content, style), encoding="utf-8", newline="")
+ 
+     def list_files(self, subdir: str = "", limit: int = 500) -> list[str]:
+         base = self._resolve_safe(subdir) if subdir else self._root

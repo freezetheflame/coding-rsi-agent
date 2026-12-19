@@ -1,0 +1,346 @@
+diff --git a/agent_harness/core/engine.py b/agent_harness/core/engine.py
+index 10a9225..2e462ff 100644
+--- a/agent_harness/core/engine.py
++++ b/agent_harness/core/engine.py
+@@ -112,6 +112,7 @@ class AgentEngine:
+                 tools_schema=tools_schema,
+                 state=policy_state,
+                 fs=self.fs,
++                shell=self.shell,
+             )
+             await self.hooks.emit(start_ctx)
+ 
+diff --git a/agent_harness/core/pipeline.py b/agent_harness/core/pipeline.py
+index 514836d..b4091f2 100644
+--- a/agent_harness/core/pipeline.py
++++ b/agent_harness/core/pipeline.py
+@@ -72,6 +72,7 @@ class HookContext:
+     usage: TokenUsage | None = None
+     notices: list[str] = field(default_factory=list)
+     extra: dict[str, Any] = field(default_factory=dict)
++    shell: Any = None  # Optional shell seam (set on TASK_START; used by env pre-seeding)
+ 
+ 
+ HookFn = Callable[[HookContext], HookDirective | None | Awaitable[HookDirective | None]]
+diff --git a/agent_harness/policies/__init__.py b/agent_harness/policies/__init__.py
+index 935f8ca..f042a25 100644
+--- a/agent_harness/policies/__init__.py
++++ b/agent_harness/policies/__init__.py
+@@ -5,6 +5,7 @@ from __future__ import annotations
+ from agent_harness.core.pipeline import HookRegistry
+ from agent_harness.policies.context_builder import ContextBuilderPolicy
+ from agent_harness.policies.defaults import PolicyConfig
++from agent_harness.policies.environment import EnvironmentPolicy
+ from agent_harness.policies.observation import ObservationPolicy
+ from agent_harness.policies.safety_guard import SafetyGuardPolicy
+ from agent_harness.policies.stall_guard import StallGuardPolicy
+@@ -17,6 +18,7 @@ def register_default_policies(
+ ) -> PolicyConfig:
+     """Register the default V0 coding-agent policies onto the event pipeline."""
+     cfg = config or PolicyConfig()
++    EnvironmentPolicy(cfg).register(registry)
+     ContextBuilderPolicy(cfg).register(registry)
+     ObservationPolicy(cfg).register(registry)
+     SafetyGuardPolicy(cfg).register(registry)
+@@ -27,6 +29,7 @@ def register_default_policies(
+ 
+ __all__ = [
+     "PolicyConfig",
++    "EnvironmentPolicy",
+     "ContextBuilderPolicy",
+     "ObservationPolicy",
+     "SafetyGuardPolicy",
+diff --git a/agent_harness/policies/context_builder.py b/agent_harness/policies/context_builder.py
+index 28e46cf..0307f5c 100644
+--- a/agent_harness/policies/context_builder.py
++++ b/agent_harness/policies/context_builder.py
+@@ -28,6 +28,7 @@ Efficiency Rules:
+ - When a long tool output is truncated, use `read_log(event_id, start, end)` to inspect specific lines instead of re-running the same command.
+ - Keep your changes focused on the issue; do not leave temporary debug scripts untracked in the repository.
+ - You are running in an offline single-commit sandbox: never attempt network access (`curl`, `wget`, `git fetch`) or search for external PRs/solutions; solve solely from the local codebase and tests.
++- Workspace Environment facts (cwd, canonical Python interpreter, pytest availability, git availability, top-level layout) are pre-seeded in the first user message by the harness. Never waste steps re-probing them with `pwd`, `ls`, `python --version`, `where python`, `pip list`, or `git log`; when a `run` fails, re-read the error and adjust the command, do not hunt for other interpreters.
+ """
+ 
+ 
+@@ -70,6 +71,7 @@ def build_context(
+     system_prompt: str = SYSTEM_PROMPT,
+     project_instructions: str = "",
+     include_initial_task_prompt: bool = True,
++    env_facts: str = "",
+ ) -> tuple[list[LLMMessage], int, str]:
+     """Assemble prefix-cache-friendly model messages.
+ 
+@@ -84,17 +86,15 @@ def build_context(
+     static_system = LLMMessage(role="system", content=full_system)
+     assembled: list[LLMMessage] = [static_system]
+     if include_initial_task_prompt and task_problem.strip():
+-        assembled.append(
+-            LLMMessage(
+-                role="user",
+-                content=(
+-                    f"Repository: {repo}\n\n"
+-                    f"Problem Statement:\n{task_problem.strip()}\n\n"
+-                    "Inspect the codebase, propose your plan via `plan`, implement the fix, "
+-                    "and verify it before calling `finish`."
+-                ),
+-            )
++        initial_user = (
++            f"Repository: {repo}\n\n"
++            f"Problem Statement:\n{task_problem.strip()}\n\n"
++            "Inspect the codebase, propose your plan via `plan`, implement the fix, "
++            "and verify it before calling `finish`."
+         )
++        if env_facts.strip():
++            initial_user += f"\n\n{env_facts.strip()}"
++        assembled.append(LLMMessage(role="user", content=initial_user))
+ 
+     active_history = history[window_start_idx:]
+     if compaction_summary:
+@@ -157,6 +157,7 @@ class ContextBuilderPolicy:
+         custom_sys = str(ctx.state.get("system_prompt") or SYSTEM_PROMPT)
+         proj_instr = str(ctx.state.get("project_instructions") or "")
+         include_initial = bool(ctx.state.get("include_initial_task_prompt", True))
++        env_facts = str(ctx.state.get("env_facts") or "")
+         messages, new_start, new_summary = build_context(
+             task_problem=ctx.task.problem_statement,
+             repo=ctx.task.repo,
+@@ -168,6 +169,7 @@ class ContextBuilderPolicy:
+             system_prompt=custom_sys,
+             project_instructions=proj_instr,
+             include_initial_task_prompt=include_initial,
++            env_facts=env_facts,
+         )
+         if new_start != win_start:
+             ctx.state["compaction_window_start"] = new_start
+diff --git a/agent_harness/policies/defaults.py b/agent_harness/policies/defaults.py
+index 1ef6759..f07ceb4 100644
+--- a/agent_harness/policies/defaults.py
++++ b/agent_harness/policies/defaults.py
+@@ -29,6 +29,11 @@ class PolicyConfig:
+     read_overlap_max_ranges_per_file: int = 32
+     read_overlap_max_tracked_files: int = 128
+ 
++    # Environment pre-seeding & probe steering
++    env_facts_max_chars: int = 2_600
++    env_facts_max_files: int = 80
++    env_probe_steer_threshold: int = 2
++
+     # Deterministic Stop Gate (Claude Code anti-premature-finish)
+     enable_stop_gate: bool = True
+     require_non_empty_diff: bool = True
+diff --git a/agent_harness/policies/environment.py b/agent_harness/policies/environment.py
+new file mode 100644
+index 0000000..74fbfaf
+--- /dev/null
++++ b/agent_harness/policies/environment.py
+@@ -0,0 +1,156 @@
++"""Workspace environment pre-seeding policy.
++
++Computes deterministic environment facts once at task start (working directory,
++canonical Python interpreter & version, pytest availability, git history
++availability, top-level tree) and injects them into the initial context so the
++solver never wastes action steps re-probing the environment (`pwd && ls`,
++`where python`, `pip list`, `python --version`, `git log`, interpreter
++hunting...). The probe runs harness-internally through the shell seam: it
++consumes zero agent steps and is never logged as a step action.
++"""
++
++from __future__ import annotations
++
++import re
++
++from agent_harness.core.pipeline import HookContext, HookDirective, HookEvent, HookRegistry
++from agent_harness.policies.defaults import PolicyConfig
++
++# Single physical line (no double quotes, semicolon-joined statements) so it
++# works verbatim under both POSIX sh and Windows cmd.exe quoting rules.
++_PROBE_CODE = (
++    "import sys,os,platform,subprocess,importlib.util,shutil;"
++    "print('cwd=',os.getcwd(),sep='');"
++    "print('python=',sys.executable,sep='');"
++    "print('version=',sys.version.split()[0],sep='');"
++    "print('platform=',platform.system(),sep='');"
++    "print('pytest=',bool(importlib.util.find_spec('pytest')),sep='');"
++    "g=shutil.which('git');"
++    "r=subprocess.run([g,'log','--oneline','-1'],capture_output=True,text=True) if g else None;"
++    "print('git_head=',(r.stdout.strip().splitlines()[0][:60] if r and r.returncode==0 and r.stdout.strip() else 'UNAVAILABLE'),sep='');"
++    "d=subprocess.run([g,'status','--porcelain'],capture_output=True,text=True) if g else None;"
++    "print('git_dirty=',len([x for x in (d.stdout or '').splitlines() if x.strip()]) if d and d.returncode==0 else -1,sep='')"
++)
++
++_PROBE_FACT_KEYS = ("cwd", "python", "version", "platform", "pytest", "git_head", "git_dirty")
++
++
++class EnvironmentPolicy:
++    """Pre-seeds immutable workspace/environment facts into the initial prompt."""
++
++    def __init__(self, config: PolicyConfig) -> None:
++        self.config = config
++
++    def register(self, registry: HookRegistry) -> None:
++        registry.register(
++            HookEvent.TASK_START,
++            self.on_task_start,
++            name="environment.preseed",
++            priority=5,
++        )
++
++    async def on_task_start(self, ctx: HookContext) -> HookDirective | None:
++        if ctx.state.get("env_facts"):
++            return None
++        facts = await self._gather_facts(ctx)
++        if facts:
++            ctx.state["env_facts"] = facts
++        return None
++
++    async def _gather_facts(self, ctx: HookContext) -> str:
++        """Probe the workspace once; return a deterministic env facts block (or "")."""
++        probe: dict[str, str] = {}
++        shell = getattr(ctx, "shell", None)
++        if shell is not None:
++            for py in ("python", "python3"):
++                try:
++                    out = await shell.run(
++                        f'{py} -c "{_PROBE_CODE}"',
++                        idle_timeout_sec=20,
++                        hard_timeout_sec=45,
++                        max_output_bytes=64_000,
++                    )
++                except Exception:
++                    out = None
++                if out is not None and out.exit_code == 0 and out.stdout.strip():
++                    for line in out.stdout.splitlines():
++                        for key in _PROBE_FACT_KEYS:
++                            prefix = f"{key}="
++                            if line.startswith(prefix):
++                                probe[key] = line[len(prefix):].strip()
++                    break
++
++        # Structured facts for downstream steering (e.g. StallGuard probe notices)
++        ctx.state["env_python_exec"] = probe.get("python") or "python"
++        ctx.state["env_python_version"] = probe.get("version") or "unknown"
++        ctx.state["env_git_head"] = probe.get("git_head") or "UNAVAILABLE"
++
++        cwd = probe.get("cwd") or (getattr(shell, "cwd", "") if shell is not None else "")
++        lines: list[str] = [
++            "## Workspace Environment (pre-computed by the harness — do NOT re-probe these facts)",
++        ]
++        if cwd:
++            lines.append(
++                f"- Working directory: {cwd} — every `run` command already starts here; "
++                "never spend steps on `pwd`, `ls`, or `cd` discovery."
++            )
++        py = probe.get("python")
++        ver = probe.get("version")
++        if py:
++            lines.append(
++                f"- Canonical Python: `{py}` (Python {ver or '?'}). Always use the bare `python` "
++                "command in `run` — never hunt for other interpreter paths, `conda` envs, or "
++                "`where python`."
++            )
++        if probe.get("pytest"):
++            pytest_avail = probe["pytest"] == "True"
++            lines.append(f"- pytest importable: {'yes' if pytest_avail else 'no'}")
++        git_head = probe.get("git_head")
++        if git_head is not None:
++            if git_head == "UNAVAILABLE":
++                lines.append(
++                    "- git history: UNAVAILABLE in this sandbox (shallow clone / no .git). "
++                    "`git log`/`git show` will fail — use `read`, `search`, and `outline` instead."
++                )
++            else:
++                dirty = probe.get("git_dirty")
++                lines.append(
++                    f"- git: HEAD={git_head}, dirty_files={dirty if dirty not in (None, '-1') else '?'}"
++                )
++
++        entries: list[str] = []
++        if ctx.fs is not None:
++            try:
++                entries = ctx.fs.list_files("", limit=self.config.env_facts_max_files)
++            except Exception:
++                entries = []
++            if entries:
++                if len(entries) >= self.config.env_facts_max_files:
++                    entries = entries + ["..."]
++                lines.append(
++                    f"- Top-level layout (first {self.config.env_facts_max_files} files):\n  "
++                    + "\n  ".join(entries)
++                )
++
++        block = "\n".join(lines)
++        if len(block) > self.config.env_facts_max_chars:
++            block = block[: self.config.env_facts_max_chars - 40] + "\n...[environment facts truncated]"
++        return block if (probe or entries) else ""
++
++
++def classify_run_failure(command: str, exit_code: int) -> str | None:
++    """Classify a failing `run` command as an environment probe (for StallGuard steering).
++
++    Returns "interpreter" | "git" | None. Interpreter probes are commands that
++    reference a path-qualified python binary or environment discovery tools;
++    git probes are history/status lookups that fail on shallow clones.
++    """
++    if exit_code == 128 and re.search(r"\bgit\s+(log|status|show)\b", command, re.IGNORECASE):
++        return "git"
++    if re.search(
++        r"[\\/][Pp]ython[23]?(?:[0-9.]*)?(?:\.exe)?\b|\bconda\b|\bwhere\s+python\b|\bpip\s+(?:list|cache|show)\b",
++        command,
++        re.IGNORECASE,
++    ):
++        return "interpreter"
++    return None
+diff --git a/agent_harness/policies/stall_guard.py b/agent_harness/policies/stall_guard.py
+index 7f4fb34..81dd8f6 100644
+--- a/agent_harness/policies/stall_guard.py
++++ b/agent_harness/policies/stall_guard.py
+@@ -4,6 +4,7 @@ from __future__ import annotations
+ 
+ from agent_harness.core.pipeline import HookContext, HookDirective, HookEvent, HookRegistry
+ from agent_harness.policies.defaults import PolicyConfig
++from agent_harness.policies.environment import classify_run_failure
+ 
+ 
+ class StallGuardPolicy:
+@@ -121,6 +122,41 @@ class StallGuardPolicy:
+                 "and adjust your strategy before retrying.]"
+             )
+ 
++        # Targeted steering for failing environment probes (wasted_steps reduction)
++        if tc.name == "run" and res.status != "ok":
++            exit_code = (res.metadata or {}).get("exit_code")
++            if not isinstance(exit_code, int) and res.error:
++                try:
++                    exit_code = int(str(res.error).split("=", 1)[1])
++                except (IndexError, ValueError):
++                    exit_code = 0
++            kind = classify_run_failure(
++                str(tc.arguments.get("command") or ""), int(exit_code or 0)
++            )
++            if kind:
++                probe_kinds: list[str] = ctx.state.setdefault("failed_probe_kinds", [])
++                probe_kinds.append(kind)
++                if len(probe_kinds) > 16:
++                    del probe_kinds[:-16]
++                steered: set[str] = ctx.state.setdefault("probe_steered_kinds", set())
++                count = sum(1 for k in probe_kinds if k == kind)
++                if kind not in steered and count >= self.config.env_probe_steer_threshold:
++                    steered.add(kind)
++                    if kind == "interpreter":
++                        py = str(ctx.state.get("env_python_exec") or "python")
++                        ver = str(ctx.state.get("env_python_version") or "unknown")
++                        notices.append(
++                            f"[StallGuard: {count} failing interpreter/environment probes detected. "
++                            f"Stop hunting for Python installations — the workspace's canonical "
++                            f"interpreter is `{py}` (Python {ver}); simply use `python` in `run` commands.]"
++                        )
++                    else:
++                        notices.append(
++                            "[StallGuard: git history/status commands keep failing in this sandbox "
++                            "(shallow clone or no .git). Do not retry `git log`/`git status`; rely on "
++                            "`read`, `search`, `outline` and the pre-seeded environment facts instead.]"
++                        )
++
+         if notices:
+             tail_bag: list[str] = ctx.state.setdefault("pending_tail_notices", [])
+             tail_bag.extend(notices)
